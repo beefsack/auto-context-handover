@@ -1,20 +1,31 @@
 # auto-context-handover
 
-> **Your agent forgets things long before the context window is full. This plugin gets it to write down what matters and hand over to a fresh session while it still remembers.**
+> **Context compaction without a summarizer: the session's own model writes the handover, and a fresh session continues the work while context is still healthy.**
 
-A 1M-token context window is mostly a marketing number. In practice, quality rots well before 512k: decisions slip out of view, the model contradicts itself, re-reads the same files and goes around in circles. Filling the window does not buy a more capable agent, it buys a more expensive one with worse judgement.
+`auto-context-handover` is notes-based context compaction implemented as a plugin. The model holding the task — not a separate summarizer — writes down what its successor needs to know, and the work moves to a clean session. That lets a session run at a healthy size, 200,000 tokens by default, while context is still in good shape instead of filling the window until quality rots and the model starts going in circles.
 
-So do not fill it. Hand over.
+## What sets this apart
 
-`auto-context-handover` runs the session at a healthy size and then moves the work to a clean one. When measured context reaches the soft limit — 200,000 tokens by default, or 70% of the model's window if that is smaller — the plugin nudges the session's own model to finish its current unit of work and write a handover. A fresh session, seeded with that handover, continues the task with the same agent, model, variant and working directory. The old session records a forward link (`continued in session <id>`) and stays readable as a record.
+- **The model is the compactor, not a summarizer.** In conventional compaction, a summarizer rewrites history into a recap. Here the active model decides what matters and writes the handover itself; the plugin invokes no model of its own, and the handover text is stored verbatim and replayed verbatim.
+- **A fresh session, not a rewritten transcript.** Where the harness allows it, the continuation is a new session seeded with the handover and a backlink; the source session records `continued in session <id>` and locks. On OpenCode the successor opens with the same agent, model, variant and working directory, and the TUI follows the rollover if you are viewing the source. Native compaction stays enabled and untouched and may still happen first.
+- **A structured handover, not a recap.** A fixed six-section template asks for original instructions and constraints, completed work with decision provenance and verification status, the exact current state and risks, key snippets, negative knowledge, and prioritized next steps. The successor is told that completed steps are done and must not be repeated, and that predecessor facts are trusted unless marked unverified.
+- **Measured soft-limit trigger, early and automatic.** On OpenCode, context is measured each turn. At the soft limit — 200,000 tokens by default, or 70% of the model's window if smaller — the plugin appends a nudge to finish the current unit of work and hand over, escalating at +10% and +20%. It does not wait for overflow or a full window.
+- **Nudge by default, enforcement opt-in.** The plugin nudges the model rather than overriding it. `hard` is an opt-in backstop that leaves only `context_handover` callable, `onHandover.primary: "lock"` stops with no successor, and an experimental loop guard halts successor chains that stop adding work.
+- **Subagent continuity through the parent.** In harnesses that expose child sessions, the handover replaces the subagent's final report; the parent gets a short receipt and normally spawns a same-type successor with the same model and effort, whose prompt points it to the full note via `read_handover` by reference rather than pasting the handover into the spawn prompt. The successor replaces its predecessor as the same logical subagent rather than adding another one beside it.
+- **One plugin, many harnesses.** OpenCode V2 is the primary target; adapters also cover Pi, Claude Code, Codex CLI, GitHub Copilot CLI, Cline, Kilo, Amp, Goose, Crush, Qwen Code, OpenHands and AiderDesk at varying maturity.
 
-This is notes-based compaction implemented as a plugin: the model compacts itself into a handover note, and a clean session replaces the old one, instead of a host summarizing history in place and hoping the important parts survive. It runs today in OpenCode V2 and, with varying maturity, in a growing set of other harnesses.
+## Compared with oh-my-pi notes-backed context windows
 
-## Why hand over instead of compacting
+The closest reference, and the same core bet, is oh-my-pi's experimental [notes-backed context windows](https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md#experimental-notes-backed-context-windows): the model keeps its own working notes and rolls over with no summarization call. If you run oh-my-pi, that native mode already provides this style of compaction inside the harness; this repository brings the idea to other harnesses as a plugin.
 
-Automatic compaction usually fires once the window is nearly full, replaces history with a generic recap, and lets the model carry on inside a rewritten transcript — often missing the exact details that the next step depended on.
+The two differ in emphasis:
 
-A handover is a deliberate seam. The working model decides what its successor needs, and writes it down once, at a boundary it chooses. The new session starts from a clean window that contains only what matters: no accumulated tool output, no abandoned lines of reasoning, no half-relevant history.
+- **Where the boundary lives.** oh-my-pi resets the context window inside the same session journal: `context_notes` holds the notebook, `new_context` requests rollover at the next safe tool boundary (retaining recent tool-call/result units and the latest request), and original messages and tool output stay reachable through `history://`. Here the default is a new session for top-level work, with the old session kept as a record, or a parent-spawned successor for subagents.
+- **Who drives the note-taking.** oh-my-pi leaves notebook quality and timely updates to the model, with a once-per-window reminder near the automatic threshold. This plugin drives the timing from measured context and appends staged soft-limit nudges that tell the model when to finish its unit and write the handover (the table below records per-harness variations).
+- **What gets written.** oh-my-pi keeps a bounded working notebook (16,384 UTF-8 bytes per revision). This plugin asks for a six-section handover document, including negative knowledge and verification provenance, and replays it verbatim.
+- **Coexistence.** oh-my-pi's notes-backed mode replaces automatic summary recompression when enabled. This plugin leaves native compaction untouched; it only nudges, optionally gates, and rotates.
+
+One capability difference: oh-my-pi exposes the original transcript through its `history://` history route (`read` and `grep`), while `read_handover` here returns the stored handover only. The successor works from the note; the source session remains available as a record.
 
 ## What the handover contains
 
@@ -25,22 +36,22 @@ A handover is a deliberate seam. The working model decides what its successor ne
 - **Negative knowledge** — dead ends, failed approaches and things not to try again.
 - **Prioritized next steps** — executable steps that continue the task.
 
-Negative knowledge is where a handover earns its keep. A compacted transcript keeps the noise and drops whatever the summary missed; a handover carries forward what mattered, including the roads that led nowhere.
+Negative knowledge is where a handover earns its keep. A summary keeps what the summarizer noticed and drops the rest; a handover explicitly carries forward what mattered, including the roads that led nowhere.
 
 ## How the loop runs
 
-1. After each assistant turn the plugin measures the live context: normalized input, cache reads and writes, output and reasoning from the host's usage record, plus a chars/4 estimate for trailing text and settled tool results.
+1. Each turn the plugin measures the live context from the latest assistant usage — normalized input, cache reads and writes, output and reasoning — plus a chars/4 estimate for trailing text and settled tool results.
 2. At the soft limit it appends a fixed nudge to the end of the conversation and escalates at +10% and +20%. The wording tells the model to finish the current step, not to abandon it.
 3. The model calls `context_handover({ handover, summary })`. The full text is stored verbatim and replayed verbatim; nothing rewrites it on the way in or out.
 4. A successor root session opens in the original directory with the active agent, model and variant, seeded with the handover and its backlink, and continues from "Prioritized next steps". Subagents use the same pattern through their parent: the child stores the note, returns a short summary and the parent normally spawns a same-type successor that reads it with `read_handover`.
 
 ## What you actually do
 
-This plugin does not compact the transcript in place; it hands the session over. On OpenCode, you do not have to trigger anything: the live context is measured after every assistant turn, the nudge is appended when the soft limit is reached, the model writes the note at the end of its current unit of work, and, with the default settings, the linked successor opens by itself. If you are still on the source in the TUI, the view follows the rollover; desktop and web do not. If the rollover happens while you are elsewhere, the old session records `continued in session <id>` and you can open the successor from there. You can also ask the model for a handover before the limit; the tool is available on explicit request.
+This plugin does not compact the transcript in place; it hands the session over. On OpenCode, you do not have to trigger anything: the live context is measured each turn, the nudge is appended when the soft limit is reached, the model writes the note at the end of its current unit of work, and, with the default settings, the linked successor opens by itself. If you are still on the source in the TUI, the view follows the rollover; desktop and web do not. If the rollover happens while you are elsewhere, the old session records `continued in session <id>` and you can open the successor from there. You can also ask the model for a handover before the limit; the tool is available on explicit request.
 
 No adapter requires a manual compaction step. The harnesses differ in how much of the continuation the host lets the plugin automate; once installed and trusted, the nudge itself is automatic in every adapter except Goose, where the Stop-denial notices are opt-in. Pi rolls the top-level session over automatically and keeps `/handover` as a manual fallback. Amp opens a successor thread. Crush can create a background successor when you opt in. Claude Code, Codex, Copilot and Qwen expose subagent sessions to the plugin: the subagent writes the note, hands a short receipt to its parent, and the parent agent is told to spawn a same-type successor. Cline, Kilo, Goose, OpenHands and AiderDesk store the note; you open a fresh session and use the reader prompt to load it. The table below states the case for each host, along with whether it has a hard gate.
 
-The plugin only measures, nudges, optionally hard-gates and rotates. It makes no model calls of its own and leaves `compaction.auto` untouched: native compaction remains available and may still happen first. The default is a nudge, not an override. `hard` is an opt-in backstop that removes every tool except `context_handover` once the limit is reached, and `onHandover.primary: "lock"` stops with no successor at all. OpenCode V2 (`>=2.2 <3`, assessed against 2.2.5) is the primary target; the other adapters vary in maturity, and the table below records the continuation behavior, support status and known gaps for each host.
+OpenCode V2 (`>=2.2 <3`, assessed against 2.2.5) is the primary target; the other adapters vary in maturity, and the table below records continuation behavior, support status and known gaps for each host.
 
 ## Supported harnesses
 
