@@ -8,7 +8,7 @@ So do not fill it. Hand over.
 
 `auto-context-handover` runs the session at a healthy size and then moves the work to a clean one. When measured context reaches the soft limit — 200,000 tokens by default, or 70% of the model's window if that is smaller — the plugin nudges the session's own model to finish its current unit of work and write a handover. A fresh session, seeded with that handover, continues the task with the same agent, model, variant and working directory. The old session records a forward link (`continued in session <id>`) and stays readable as a record.
 
-This is notes-based compaction implemented as a plugin: the model compacts itself by writing what its successor needs, instead of having its history summarized underneath it. It runs today in OpenCode V2 and, with varying maturity, in a growing set of other harnesses.
+This is notes-based compaction implemented as a plugin: the model compacts itself by writing what its successor needs, instead of a host summarizing its history and hoping the important parts survive. It runs today in OpenCode V2 and, with varying maturity, in a growing set of other harnesses.
 
 ## Why hand over instead of compacting
 
@@ -32,7 +32,7 @@ Negative knowledge is where a handover earns its keep. A compacted transcript ke
 1. After each assistant turn the plugin measures the live context: normalized input, cache reads and writes, output and reasoning from the host's usage record, plus a chars/4 estimate for trailing text and settled tool results.
 2. At the soft limit it appends a fixed nudge to the end of the conversation and escalates at +10% and +20%. The wording tells the model to finish the current step, not to abandon it.
 3. The model calls `context_handover({ handover, summary })`. The full text is stored verbatim and replayed verbatim; nothing rewrites it on the way in or out.
-4. A successor root session opens in the original directory with the active agent, model and variant, reads the note with `read_handover` and continues from "Prioritized next steps". Subagents use the same pattern through their parent: the child stores the note, returns a short summary and the parent spawns a same-type successor.
+4. A successor root session opens in the original directory with the active agent, model and variant, seeded with the handover and its backlink, and continues from "Prioritized next steps". Subagents use the same pattern through their parent: the child stores the note, returns a short summary and the parent spawns a same-type successor that reads it with `read_handover`.
 
 The plugin only measures, nudges, optionally hard-gates and rotates. It makes no model calls of its own and leaves `compaction.auto` untouched: native compaction remains available and may still happen first. The default is a nudge, not an override. `hard` is an opt-in backstop that removes every tool except `context_handover` once the limit is reached, and `onHandover.primary: "lock"` stops with no successor at all. The bundled TUI companion follows a successful rollover if you are still viewing the old session; desktop and web do not.
 
