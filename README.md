@@ -46,7 +46,7 @@ The plugin only measures, nudges, optionally hard-gates and rotates. It makes no
 
 Non-OpenCode adapters have no hard token gate; live model compliance remains unverified. In this table, a top-level session is the session you started, and a subagent is a child session spawned from it (the adapter sections call these roots and children).
 
-| Harness | Status | At the limit | Hard gate | Known issues / missing functionality |
+| Harness | Status | At the soft limit | Hard gate | Known issues / missing functionality |
 | --- | --- | --- | --- | --- |
 | [OpenCode (primary)](#behavior) | Supported (`>=2.2 <3`) | Automatic rollover to a linked top-level session; the TUI follows if you are viewing the source. Subagents hand a summary to the parent, which normally spawns a same-type successor. | Opt-in | Assessed 2.2.5; top-level successors cannot resume background children |
 | [Claude Code](#claude-code-subagent-only-adapter) | Supported | Subagents only: the subagent writes and hands back; the parent agent is told to spawn a successor. Top-level sessions can read but not write. | No | 10-35% batch overshoot; parent continuation advisory |
