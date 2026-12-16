@@ -1,60 +1,123 @@
 # auto-context-handover
 
-Measured soft-limit handover plugin for OpenCode V2 (supports `>=2.2 <3`, assessed against 2.2.5).
+> **Context compaction without a summarizer: the session's own model writes the handover, and a fresh session continues the work while context is still healthy.**
 
-Also includes a [Pi root-session adapter](#pi-root-session-adapter) (assessed
-against 1.5.2, automatic root rollover), a [Codex child adapter](#codex-cli-subagent-first-adapter)
-and a [Claude child adapter](#claude-code-subagent-only-adapter), plus a
-[Crush root adapter](#crush-root-session-adapter) and an
-[AiderDesk root adapter](#aiderdesk-root-agent-task-adapter) and a
-[Cline CLI/SDK root adapter](#cline-clisdk-root-adapter), plus an
-[Amp focused-root adapter](#amp-focused-root-adapter), a
-[Goose root adapter](#goose-root-session-adapter), a
-[Kilo root adapter](#kilo-root-session-adapter) and a
-[Qwen child adapter](#qwen-code-subagent-first-adapter), plus an
-[OpenHands SDK adapter](#openhands-sdk-adapter) (not a CLI plugin).
+`auto-context-handover` is notes-based context compaction implemented as a plugin. The model holding the task — not a separate summarizer — writes down what its successor needs to know, and the work moves to a clean session. That lets a session run at a healthy size, 200,000 tokens by default, while context is still in good shape instead of filling the window until quality rots and the model starts going in circles.
 
-The session's own model writes the handover; a linked fresh session continues it automatically, or lock mode stops without a successor. Subagents return only a summary to the parent.
+## Usual compaction vs notes-based handover
 
-The plugin only measures, warns, hard-gates, and rotates.
-`compaction.auto` stays on and untouched. Activation
-is runtime only: the plugin registers hooks and tools on host load, no model
-calls. The bundled TUI companion follows successful root rollovers when you
-are still viewing the old session. It never switches you away from another
-session or shows review/confirmation UI. Desktop and web do not auto-follow.
+![Conventional compaction compared with notes-based handover](docs/compaction-comparison.svg)
+
+*Conventional compaction (left) sends the transcript to a summarizer and keeps going in the same session on a recap. `auto-context-handover` (right) measures context, nudges the working model at a soft limit, stores its six-section handover verbatim, and continues in a fresh session seeded with it.*
+
+## Quickstart
+
+OpenCode V2 (`>=2.2 <3`) on Node `>=22.18` is the primary target. In a terminal:
+
+```sh
+git clone https://github.com/beefsack/auto-context-handover /absolute/path/to/auto-context-handover
+cd /absolute/path/to/auto-context-handover
+npm install
+```
+
+Add the plugin to your project's `opencode.jsonc` (or the global config):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    { "package": "/absolute/path/to/auto-context-handover", "options": {
+      "soft": 200000
+    } }
+  ]
+}
+```
+
+Start OpenCode (or reload it if it was already running). There is no command to run and no separate installer. Work as usual: context is measured each turn, and when it reaches the soft limit the model is nudged to finish its current step and write the handover. With the default settings the linked successor opens by itself, and the TUI follows it if you are still viewing the source session.
+
+To watch a rollover within a couple of model turns, set the options to `{ "soft": 2000, "hard": 4000 }` and give the agent a task that needs at least two turns. You can also ask the model to write a handover at any time; the tool is available on explicit request. Other harnesses have their own install notes under [Supported harnesses](#supported-harnesses).
+
+## What sets this apart
+
+- **The model is the compactor, not a summarizer.** In conventional compaction, a summarizer rewrites history into a recap. Here the active model decides what matters and writes the handover itself; the plugin invokes no model of its own, and the handover text is stored verbatim and replayed verbatim.
+- **A fresh session, not a rewritten transcript.** Where the harness allows it, the continuation is a new session seeded with the handover and a backlink; the source session records `continued in session <id>` and locks. On OpenCode the successor opens with the same agent, model, variant and working directory, and the TUI follows the rollover if you are viewing the source. Native compaction stays enabled and untouched and may still happen first.
+- **A structured handover, not a recap.** A fixed six-section template asks for original instructions and constraints, completed work with decision provenance and verification status, the exact current state and risks, key snippets, negative knowledge, and prioritized next steps. The successor is told that completed steps are done and must not be repeated, and that predecessor facts are trusted unless marked unverified.
+- **Measured soft-limit trigger, early and automatic.** On OpenCode, context is measured each turn. At the soft limit — 200,000 tokens by default, or 70% of the model's window if smaller — the plugin appends a nudge to finish the current unit of work and hand over, escalating at +10% and +20%. It does not wait for overflow or a full window.
+- **Nudge by default, enforcement opt-in.** The plugin nudges the model rather than overriding it. `hard` is an opt-in backstop that leaves only `context_handover` callable, `onHandover.primary: "lock"` stops with no successor, and an experimental loop guard halts successor chains that stop adding work.
+- **Subagent continuity through the parent.** In harnesses that expose child sessions, the handover replaces the subagent's final report; the parent gets a short receipt and normally spawns a same-type successor with the same model and effort, whose prompt points it to the full note via `read_handover` by reference rather than pasting the handover into the spawn prompt. The successor replaces its predecessor as the same logical subagent rather than adding another one beside it.
+- **One plugin, many harnesses.** OpenCode V2 is the primary target; adapters also cover Pi, Claude Code, Codex CLI, GitHub Copilot CLI, Cline, Kilo, Amp, Goose, Crush, Qwen Code, OpenHands and AiderDesk at varying maturity.
+
+## Compared with oh-my-pi notes-backed context windows
+
+The closest reference, and the same core bet, is oh-my-pi's experimental [notes-backed context windows](https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md#experimental-notes-backed-context-windows): the model keeps its own working notes and rolls over with no summarization call. If you run oh-my-pi, that native mode already provides this style of compaction inside the harness; this repository brings the idea to other harnesses as a plugin.
+
+The two differ in emphasis:
+
+- **Where the boundary lives.** oh-my-pi resets the context window inside the same session journal: `context_notes` holds the notebook, `new_context` requests rollover at the next safe tool boundary (retaining recent tool-call/result units and the latest request), and original messages and tool output stay reachable through `history://`. Here the default is a new session for top-level work, with the old session kept as a record, or a parent-spawned successor for subagents.
+- **Who drives the note-taking.** oh-my-pi leaves notebook quality and timely updates to the model, with a once-per-window reminder near the automatic threshold. This plugin drives the timing from measured context and appends staged soft-limit nudges that tell the model when to finish its unit and write the handover (the table below records per-harness variations).
+- **What gets written.** oh-my-pi keeps a bounded working notebook (16,384 UTF-8 bytes per revision). This plugin asks for a six-section handover document, including negative knowledge and verification provenance, and replays it verbatim.
+- **Coexistence.** oh-my-pi's notes-backed mode replaces automatic summary recompression when enabled. This plugin leaves native compaction untouched; it only nudges, optionally gates, and rotates.
+
+One capability difference: oh-my-pi exposes the original transcript through its `history://` history route (`read` and `grep`), while `read_handover` here returns the stored handover only. The successor works from the note; the source session remains available as a record.
+
+## What the handover contains
+
+- **Original instructions and constraints** — the role, rules, permissions and scope the successor must honour.
+- **Completed work and decisions** — files changed, user decisions versus agent choices, and what was verified versus merely reported.
+- **Exact current state** — where the work stopped, what is half-finished, which risks remain.
+- **Key snippets** — the short, copyable pieces the successor actually needs.
+- **Negative knowledge** — dead ends, failed approaches and things not to try again.
+- **Prioritized next steps** — executable steps that continue the task.
+
+Negative knowledge is where a handover earns its keep. A summary keeps what the summarizer noticed and drops the rest; a handover explicitly carries forward what mattered, including the roads that led nowhere.
+
+## How the loop runs
+
+1. Each turn the plugin measures the live context from the latest assistant usage — normalized input, cache reads and writes, output and reasoning — plus a chars/4 estimate for trailing text and settled tool results.
+2. At the soft limit it appends a fixed nudge to the end of the conversation and escalates at +10% and +20%. The wording tells the model to finish the current step, not to abandon it.
+3. The model calls `context_handover({ handover, summary })`. The full text is stored verbatim and replayed verbatim; nothing rewrites it on the way in or out.
+4. A successor root session opens in the original directory with the active agent, model and variant, seeded with the handover and its backlink, and continues from "Prioritized next steps". Subagents use the same pattern through their parent: the child stores the note, returns a short summary and the parent normally spawns a same-type successor that reads it with `read_handover`.
+
+## What you actually do
+
+This plugin does not compact the transcript in place; it hands the session over. On OpenCode, you do not have to trigger anything: the live context is measured each turn, the nudge is appended when the soft limit is reached, the model writes the note at the end of its current unit of work, and, with the default settings, the linked successor opens by itself. If you are still on the source in the TUI, the view follows the rollover; desktop and web do not. If the rollover happens while you are elsewhere, the old session records `continued in session <id>` and you can open the successor from there. You can also ask the model for a handover before the limit; the tool is available on explicit request.
+
+No adapter requires a manual compaction step. The harnesses differ in how much of the continuation the host lets the plugin automate; once installed and trusted, the nudge itself is automatic in every adapter except Goose, where the Stop-denial notices are opt-in. Pi rolls the top-level session over automatically and keeps `/handover` as a manual fallback. Amp opens a successor thread. Crush can create a background successor when you opt in. Claude Code, Codex, Copilot and Qwen expose subagent sessions to the plugin: the subagent writes the note, hands a short receipt to its parent, and the parent agent is told to spawn a same-type successor. Cline, Kilo, Goose, OpenHands and AiderDesk store the note; you open a fresh session and use the reader prompt to load it. The table below states the case for each host, along with whether it has a hard gate.
+
+OpenCode V2 (`>=2.2 <3`, assessed against 2.2.5) is the primary target; the other adapters vary in maturity, and the table below records continuation behavior, support status and known gaps for each host.
 
 ## Supported harnesses
 
-Non-OpenCode adapters have no hard token gate; live model compliance remains unverified.
+Non-OpenCode adapters have no hard token gate; live model compliance remains unverified. In this table, a top-level session is the session you started, and a subagent is a child session spawned from it (the adapter sections call these roots and children).
 
-| Harness | Status | Scope | Known issues / missing functionality |
-| --- | --- | --- | --- |
-| [OpenCode (primary)](#behavior) | Supported (`>=2.2 <3`) | Automatic root rollover + subagents; opt-in hard limit | Assessed 2.2.5; root successors cannot resume background children |
-| [Claude Code](#claude-code-subagent-only-adapter) | Supported | Subagents only; roots intro/read only | 10-35% batch overshoot; hard limit pending, parent continuation advisory |
-| [Codex CLI](#codex-cli-subagent-first-adapter) | Supported | Subagent-first | Undocumented source-only `PostModelRequest`; integer-only uncapped soft, live untested |
-| [GitHub Copilot CLI](#github-copilot-cli-subagent-first-adapter) | Supported | Child-first | Experimental extension API, live untested; general-purpose children lack lifecycle hooks |
-| [Cline CLI/SDK](#cline-clisdk-root-adapter) | Supported | Root advisory; manual continuation | Chars/4 estimate; VS Code extension unsupported, live untested |
-| [Pi](#pi-root-session-adapter) | Supported | Root automatic seeded successor; child read-then-replace | Heuristic child detection; new lifecycle behavior live untested |
-| [Kilo](#kilo-root-session-adapter) | Supported | Root advisory; manual continuation | Experimental transform hook; extension runtime unverified, live untested |
-| [AiderDesk](#aiderdesk-root-agent-task-adapter) | WIP/untested | Root Agent mode; manual continuation | Automatic fresh-task initialization unverified |
-| [Amp](#amp-focused-root-adapter) | WIP/untested | Focused root; automatic successor thread | No chain cap |
-| [Crush](#crush-root-session-adapter) | WIP/untested | Root; opt-in automatic successor via local server socket | Native children unsupported; one-response counter lag, no chain cap |
-| [Qwen Code](#qwen-code-subagent-first-adapter) | WIP/untested | Subagent-first | Integer-only uncapped soft |
-| [Goose](#goose-root-session-adapter) | WIP/untested | Root; manual continuation | Notices only via opt-in Stop denials |
-| [OpenHands](#openhands-sdk-adapter) | WIP/untested | Python SDK helper; manual continuation | No CLI; notices only on next user prompt |
-| Antigravity CLI | Blocked | No adapter | No hook-readable child measurement/parent identity; MCP caller binding unestablished |
-| Cursor | Blocked | Editor/CLI; no adapter | No measured pre-compaction boundary |
-| Cline VS Code extension | Blocked | No adapter | File hooks lack usage/per-request measurement |
-| Hermes Agent | Planned | To assess | No adapter |
-| Windsurf/Devin Desktop | Planned | To assess | No adapter |
-| Warp | Planned | To assess | No adapter |
-| Kiro | Not pursued | No adapter | - |
-| Zed | Not pursued | No adapter | - |
-| Mistral Vibe | Not pursued | No adapter | - |
-| OpenClaw | Not pursued | No adapter | - |
-| Aider | Not pursued | No adapter | - |
-| Gemini CLI | Dropped | No adapter | Replaced by Antigravity CLI |
-| Roo Code | Dropped | No adapter | Discontinued |
+| Harness | Status | At the soft limit | Hard gate | Known issues / missing functionality |
+| --- | --- | --- | --- | --- |
+| [OpenCode (primary)](#behavior) | Supported (`>=2.2 <3`) | Automatic rollover to a linked top-level session; the TUI follows if you are viewing the source. Subagents hand a summary to the parent, which normally spawns a same-type successor. | Opt-in | Assessed 2.2.5; top-level successors cannot resume background children |
+| [Claude Code](#claude-code-subagent-only-adapter) | Supported | Subagents only: the subagent writes and hands back; the parent agent is told to spawn a successor. Top-level sessions can read but not write. | No | 10-35% batch overshoot; parent continuation advisory |
+| [Codex CLI](#codex-cli-subagent-first-adapter) | Supported | Subagents only: the subagent writes; the parent reads a compact view and is told to spawn a successor. Top-level sessions can read but not write. | No | Undocumented source-only `PostModelRequest`; integer-only uncapped soft, live untested |
+| [GitHub Copilot CLI](#github-copilot-cli-subagent-first-adapter) | Supported | Subagents only: the subagent writes; the native stop rewrite supplies the parent receipt, and the parent is told to replace it. Top-level sessions can read but not write. | No | Experimental extension API, live untested; general-purpose children lack lifecycle hooks |
+| [Cline CLI/SDK](#cline-clisdk-root-adapter) | Supported | Top-level advisory: the model writes, then you open a fresh session and paste the reader prompt. | No | Chars/4 estimate; VS Code extension unsupported, live untested |
+| [Pi](#pi-root-session-adapter) | Supported | Automatic top-level rollover; `/handover` is the manual fallback. Subagents return a reply for the parent to replace. | No | Heuristic child detection; new lifecycle behavior live untested |
+| [Kilo](#kilo-root-session-adapter) | Supported | Top-level advisory: the model writes, then you open a fresh equipped session and paste the reader prompt. Subagents cannot write. | No | Experimental transform hook; extension runtime unverified, live untested |
+| [AiderDesk](#aiderdesk-root-agent-task-adapter) | WIP/untested | Advisory/storage only: automatic rollover is disabled; you open a fresh Agent task and use the returned reader prompt. | No | Automatic fresh-task initialization unverified |
+| [Amp](#amp-focused-root-adapter) | WIP/untested | Automatic successor thread with `show:true`; manual recovery if creation or seeding fails. | No | No chain cap |
+| [Crush](#crush-root-session-adapter) | WIP/untested | Opt-in automatic successor through the local server socket; it runs in the background and the TUI stays on the source. | No | Native children unsupported; one-response counter lag, no chain cap |
+| [Qwen Code](#qwen-code-subagent-first-adapter) | WIP/untested | Subagents only: the subagent writes; the parent reads and is told to spawn a successor. Top-level sessions can read but not write. | No | Integer-only uncapped soft |
+| [Goose](#goose-root-session-adapter) | WIP/untested | Top-level advisory; you continue manually. | No | Notices only via opt-in Stop denials |
+| [OpenHands](#openhands-sdk-adapter) | WIP/untested | Top-level advisory; you continue manually in a fresh SDK conversation. | No | No CLI; notices only on next user prompt |
+| Antigravity CLI | Blocked | No adapter. | - | No hook-readable child measurement/parent identity; MCP caller binding unestablished |
+| Cursor | Blocked | No adapter. | - | No measured pre-compaction boundary |
+| Cline VS Code extension | Blocked | No adapter. | - | File hooks lack usage/per-request measurement |
+| Hermes Agent | Planned | No adapter. | - | To assess |
+| Windsurf/Devin Desktop | Planned | No adapter. | - | To assess |
+| Warp | Planned | No adapter. | - | To assess |
+| Kiro | Not pursued | No adapter. | - | - |
+| Zed | Not pursued | No adapter. | - | - |
+| Mistral Vibe | Not pursued | No adapter. | - | - |
+| OpenClaw | Not pursued | No adapter. | - | - |
+| Aider | Not pursued | No adapter. | - | - |
+| Gemini CLI | Dropped | No adapter. | - | Replaced by Antigravity CLI |
+| Roo Code | Dropped | No adapter. | - | Discontinued |
 
 ## Install (local directory)
 
