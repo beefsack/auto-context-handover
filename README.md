@@ -4,6 +4,39 @@
 
 `auto-context-handover` is notes-based context compaction implemented as a plugin. The model holding the task — not a separate summarizer — writes down what its successor needs to know, and the work moves to a clean session. That lets a session run at a healthy size, 200,000 tokens by default, while context is still in good shape instead of filling the window until quality rots and the model starts going in circles.
 
+## Usual compaction vs notes-based handover
+
+![Conventional compaction compared with notes-based handover](docs/compaction-comparison.svg)
+
+*Conventional compaction (left) sends the transcript to a summarizer and keeps going in the same session on a recap. `auto-context-handover` (right) measures context, nudges the working model at a soft limit, stores its six-section handover verbatim, and continues in a fresh session seeded with it.*
+
+## Quickstart
+
+OpenCode V2 (`>=2.2 <3`) on Node `>=22.18` is the primary target. In a terminal:
+
+```sh
+git clone https://github.com/beefsack/auto-context-handover /absolute/path/to/auto-context-handover
+cd /absolute/path/to/auto-context-handover
+npm install
+```
+
+Add the plugin to your project's `opencode.jsonc` (or the global config):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    { "package": "/absolute/path/to/auto-context-handover", "options": {
+      "soft": 200000
+    } }
+  ]
+}
+```
+
+Start OpenCode (or reload it if it was already running). There is no command to run and no separate installer. Work as usual: context is measured each turn, and when it reaches the soft limit the model is nudged to finish its current step and write the handover. With the default settings the linked successor opens by itself, and the TUI follows it if you are still viewing the source session.
+
+To watch a rollover within a couple of model turns, set the options to `{ "soft": 2000, "hard": 4000 }` and give the agent a task that needs at least two turns. You can also ask the model to write a handover at any time; the tool is available on explicit request. Other harnesses have their own install notes under [Supported harnesses](#supported-harnesses).
+
 ## What sets this apart
 
 - **The model is the compactor, not a summarizer.** In conventional compaction, a summarizer rewrites history into a recap. Here the active model decides what matters and writes the handover itself; the plugin invokes no model of its own, and the handover text is stored verbatim and replayed verbatim.
