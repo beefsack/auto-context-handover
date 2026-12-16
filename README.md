@@ -1,27 +1,42 @@
 # auto-context-handover
 
-Measured soft-limit handover plugin for OpenCode V2 (supports `>=2.2 <3`, assessed against 2.2.5).
+> **Your agent forgets things long before the context window is full. This plugin gets it to write down what matters and hand over to a fresh session while it still remembers.**
 
-Also includes a [Pi root-session adapter](#pi-root-session-adapter) (assessed
-against 1.5.2, automatic root rollover), a [Codex child adapter](#codex-cli-subagent-first-adapter)
-and a [Claude child adapter](#claude-code-subagent-only-adapter), plus a
-[Crush root adapter](#crush-root-session-adapter) and an
-[AiderDesk root adapter](#aiderdesk-root-agent-task-adapter) and a
-[Cline CLI/SDK root adapter](#cline-clisdk-root-adapter), plus an
-[Amp focused-root adapter](#amp-focused-root-adapter), a
-[Goose root adapter](#goose-root-session-adapter), a
-[Kilo root adapter](#kilo-root-session-adapter) and a
-[Qwen child adapter](#qwen-code-subagent-first-adapter), plus an
-[OpenHands SDK adapter](#openhands-sdk-adapter) (not a CLI plugin).
+A 1M-token context window is mostly a marketing number. In practice, quality rots well before 512k: decisions slip out of view, the model contradicts itself, re-reads the same files and goes around in circles. Filling the window does not buy a more capable agent, it buys a more expensive one with worse judgement.
 
-The session's own model writes the handover; a linked fresh session continues it automatically, or lock mode stops without a successor. Subagents return only a summary to the parent.
+So do not fill it. Hand over.
 
-The plugin only measures, warns, hard-gates, and rotates.
-`compaction.auto` stays on and untouched. Activation
-is runtime only: the plugin registers hooks and tools on host load, no model
-calls. The bundled TUI companion follows successful root rollovers when you
-are still viewing the old session. It never switches you away from another
-session or shows review/confirmation UI. Desktop and web do not auto-follow.
+`auto-context-handover` runs the session at a healthy size and then moves the work to a clean one. When measured context reaches the soft limit — 200,000 tokens by default, or 70% of the model's window if that is smaller — the plugin nudges the session's own model to finish its current unit of work and write a handover. A fresh session, seeded with that handover, continues the task with the same agent, model, variant and working directory. The old session records a forward link (`continued in session <id>`) and stays readable as a record.
+
+This is notes-based compaction implemented as a plugin: the model compacts itself by writing what its successor needs, instead of having its history summarized underneath it. It runs today in OpenCode V2 and, with varying maturity, in a growing set of other harnesses.
+
+## Why hand over instead of compacting
+
+Automatic compaction usually fires once the window is nearly full, replaces history with a generic recap, and lets the model carry on inside a rewritten transcript — often missing the exact details that the next step depended on.
+
+A handover is a deliberate seam. The working model decides what its successor needs, and writes it down once, at a boundary it chooses. The new session starts from a clean window that contains only what matters: no accumulated tool output, no abandoned lines of reasoning, no half-relevant history.
+
+## What the handover contains
+
+- **Original instructions and constraints** — the role, rules, permissions and scope the successor must honour.
+- **Completed work and decisions** — files changed, user decisions versus agent choices, and what was verified versus merely reported.
+- **Exact current state** — where the work stopped, what is half-finished, which risks remain.
+- **Key snippets** — the short, copyable pieces the successor actually needs.
+- **Negative knowledge** — dead ends, failed approaches and things not to try again.
+- **Prioritized next steps** — executable steps that continue the task.
+
+Negative knowledge is where a handover earns its keep. A compacted transcript keeps the noise and drops whatever the summary missed; a handover carries forward what mattered, including the roads that led nowhere.
+
+## How the loop runs
+
+1. After each assistant turn the plugin measures the live context: normalized input, cache reads and writes, output and reasoning from the host's usage record, plus a chars/4 estimate for trailing text and settled tool results.
+2. At the soft limit it appends a fixed nudge to the end of the conversation and escalates at +10% and +20%. The wording tells the model to finish the current step, not to abandon it.
+3. The model calls `context_handover({ handover, summary })`. The full text is stored verbatim and replayed verbatim; nothing rewrites it on the way in or out.
+4. A successor root session opens in the original directory with the active agent, model and variant, reads the note with `read_handover` and continues from "Prioritized next steps". Subagents use the same pattern through their parent: the child stores the note, returns a short summary and the parent spawns a same-type successor.
+
+The plugin only measures, nudges, optionally hard-gates and rotates. It makes no model calls of its own and leaves `compaction.auto` untouched: native compaction remains available and may still happen first. The default is a nudge, not an override. `hard` is an opt-in backstop that removes every tool except `context_handover` once the limit is reached, and `onHandover.primary: "lock"` stops with no successor at all. The bundled TUI companion follows a successful rollover if you are still viewing the old session; desktop and web do not.
+
+OpenCode V2 (`>=2.2 <3`, assessed against 2.2.5) is the primary target. Adapters cover Pi, Claude Code, Codex CLI, GitHub Copilot CLI, Cline, Kilo, Amp, Goose, Crush, Qwen Code, OpenHands and AiderDesk at varying maturity. The table below records what is supported, what is still work in progress and what remains unverified on each host.
 
 ## Supported harnesses
 
